@@ -15,6 +15,13 @@
 #include <map>
 #include <set>
 
+#if defined(__ANDROID__)
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <sys/utsname.h>
+#endif
+
 using json = common_json;
 
 struct cli_context_impl {
@@ -77,6 +84,158 @@ static std::string format_error_message(const std::string & err) {
         return format_error_message(parsed);
     }
     return err;
+}
+
+static std::string execute_approved_tool(const std::string & name, const std::string & arguments) {
+    json args = json::parse_no_throw(arguments);
+    if (args.is_discarded() || !args.is_object()) {
+        return "Error: tool arguments were not valid JSON.";
+    }
+
+    std::string description;
+    std::string url;
+    std::string package_name;
+
+    if (name == "open_website") {
+        if (!args.contains("url") || !args.at("url").is_string()) {
+            return "Error: missing URL.";
+        }
+
+        url = args.at("url").get<std::string>();
+
+        const bool https = string_starts_with(url, "https://");
+        const bool http = string_starts_with(url, "http://");
+        if ((!https && !http) || url.size() <= (https ? 8 : 7)) {
+            return "Error: only valid HTTP or HTTPS URLs are allowed.";
+        }
+
+        const size_t host_start = https ? 8 : 7;
+        const size_t host_end = url.find_first_of("/?#", host_start);
+        const std::string host = url.substr(
+            host_start,
+            host_end == std::string::npos ? std::string::npos : host_end - host_start
+        );
+
+        if (host.empty() || host.front() == '.' || host.find(' ') != std::string::npos) {
+            return "Error: URL host is invalid.";
+        }
+
+        for (unsigned char c : url) {
+            if (c <= 0x20 || c == 0x7f) {
+                return "Error: URL contains whitespace or control characters.";
+            }
+        }
+
+        description = "Open this website in the Android browser?\n" + url;
+    } else if (name == "open_android_app") {
+        if (!args.contains("package_name") || !args.at("package_name").is_string()) {
+            return "Error: missing Android package name.";
+        }
+
+        package_name = args.at("package_name").get<std::string>();
+
+        if (package_name.empty() || package_name.size() > 255 ||
+            package_name.front() == '.' || package_name.back() == '.') {
+            return "Error: invalid Android package name.";
+        }
+
+        bool previous_was_dot = true;
+        for (unsigned char c : package_name) {
+            if (c == '.') {
+                if (previous_was_dot) {
+                    return "Error: invalid Android package name.";
+                }
+                previous_was_dot = true;
+            } else if (std::isalnum(c) || c == '_') {
+                previous_was_dot = false;
+            } else {
+                return "Error: invalid character in Android package name.";
+            }
+        }
+
+        if (previous_was_dot) {
+            return "Error: invalid Android package name.";
+        }
+
+        description = "Launch this Android app?\nPackage: " + package_name;
+    } else if (name == "device_info") {
+        description = "Allow RENZ AI to read basic platform information?";
+    } else {
+        return "Error: unknown tool.";
+    }
+
+    ui::user_turn approval_turn;
+    const std::string prompt = description + "\nApprove? [y/N]: ";
+    std::string answer = approval_turn.read_input(false, prompt.c_str());
+    answer = string_strip(answer);
+    std::transform(answer.begin(), answer.end(), answer.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (answer != "y" && answer != "yes") {
+        return "The user declined this action.";
+    }
+
+    if (name == "open_website") {
+#if defined(__ANDROID__)
+        const pid_t pid = fork();
+        if (pid < 0) {
+            return "Error: could not start the Android browser launcher.";
+        }
+        if (pid == 0) {
+            execlp("termux-open-url", "termux-open-url", url.c_str(), static_cast<char *>(nullptr));
+            _exit(127);
+        }
+
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            return "Error: Android browser launcher failed.";
+        }
+        return "The website was handed to the Android browser.";
+#else
+        return "Error: website opening is supported only on Android.";
+#endif
+    }
+
+    if (name == "open_android_app") {
+#if defined(__ANDROID__)
+        const std::string launch_uri =
+            "renzlaunch://open?package=" + package_name;
+
+        const pid_t pid = fork();
+        if (pid < 0) {
+            return "Error: could not start RENZ App Launcher.";
+        }
+
+        if (pid == 0) {
+            execlp("termux-open-url", "termux-open-url",
+                launch_uri.c_str(),
+                static_cast<char *>(nullptr));
+            _exit(127);
+        }
+
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0 ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            return "Error: RENZ App Launcher could not open package " + package_name;
+        }
+
+        return "RENZ App Launcher received the request for " + package_name +
+               ". The Android app launch request was handed to RENZ Launcher.";
+#else
+        return "Error: app launching is supported only on Android.";
+#endif
+    }
+
+#if defined(__ANDROID__)
+    struct utsname info {};
+    if (uname(&info) != 0) {
+        return "Error: could not read platform information.";
+    }
+
+    return std::string("Platform: Android/Linux\nArchitecture: ") +
+           info.machine + "\nKernel: " + info.release;
+#else
+    return "Error: device information is supported only on Android.";
+#endif
 }
 
 static std::string media_type_from_ext(const std::string & fname) {
@@ -347,13 +506,73 @@ void cli_context::write_output_file(const std::string & content) {
     }
 }
 
-bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings) {
+bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings, bool allow_tools) {
     json body = {
         {"messages",          impl->messages},
         {"stream",            true},
         // in order to get timings even when we cancel mid-way
         {"timings_per_token", true},
     };
+
+    if (allow_tools) {
+        body["tools"] = json::parse_no_throw(R"TOOLS([
+            {
+                "type": "function",
+                "function": {
+                    "name": "open_website",
+                    "description": "Open a website URL in the Android browser after user approval.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "An HTTP or HTTPS website URL."
+                            }
+                        },
+                        "required": ["url"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "open_android_app",
+                    "description": "Launch an installed Android app by its package name after explicit user approval. Never guess package names; ask the user if unknown.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "package_name": {
+                                "type": "string",
+                                "description": "The Android package name, such as com.android.settings."
+                            }
+                        },
+                        "required": ["package_name"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "device_info",
+                    "description": "Get basic non-sensitive Android device and operating system information.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
+                    }
+                }
+            }
+        ])TOOLS");
+
+        if (body["tools"].is_discarded()) {
+            ui::show_error("Failed to parse built-in tool definitions.");
+            return false;
+        }
+        body["tool_choice"] = "auto";
+    } else {
+        body["tool_choice"] = "none";
+    }
     if (!client.model.empty()) {
         body["model"] = client.model;
     }
@@ -385,6 +604,38 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
             return;
         }
         const auto & delta = choice.at("delta");
+
+        if (delta.contains("tool_calls") && delta.at("tool_calls").is_array()) {
+            for (const auto & tc : delta.at("tool_calls")) {
+                const int index = tc.value("index", -1);
+                if (index < 0 || index >= 8) {
+                    continue;
+                }
+
+                if (content_out.tool_calls.size() <= static_cast<size_t>(index)) {
+                    content_out.tool_calls.resize(static_cast<size_t>(index) + 1);
+                }
+
+                auto & call = content_out.tool_calls[static_cast<size_t>(index)];
+
+                if (tc.contains("id") && tc.at("id").is_string()) {
+                    call.id += tc.at("id").get<std::string>();
+                }
+
+                if (tc.contains("function") && tc.at("function").is_object()) {
+                    const auto & fn = tc.at("function");
+
+                    if (fn.contains("name") && fn.at("name").is_string()) {
+                        call.name += fn.at("name").get<std::string>();
+                    }
+
+                    if (fn.contains("arguments") && fn.at("arguments").is_string()) {
+                        call.arguments += fn.at("arguments").get<std::string>();
+                    }
+                }
+            }
+        }
+
         if (delta.contains("reasoning_content") && delta.at("reasoning_content").is_string()) {
             const std::string text = delta.at("reasoning_content").get<std::string>();
             if (!text.empty()) {
@@ -626,16 +877,108 @@ int cli_context::run() {
 
         cli_timings timings;
         generated_content content;
-        generate_completion(content, timings);
 
-        json assistant_msg = {
-            {"role",    "assistant"},
-            {"content", content.content}
-        };
-        if (!content.reasoning.empty()) {
-            assistant_msg["reasoning_content"] = content.reasoning;
+        // Allow up to four rounds of approved tool execution.
+        bool finished = false;
+
+        for (int round = 0; round < 4; ++round) {
+            content = generated_content{};
+
+            if (!generate_completion(content, timings, true)) {
+                finished = true;
+                break;
+            }
+
+            json assistant_msg = {
+                {"role", "assistant"},
+                {"content", content.content}
+            };
+
+            if (!content.reasoning.empty()) {
+                assistant_msg["reasoning_content"] = content.reasoning;
+            }
+
+            if (content.tool_calls.empty()) {
+                impl->messages.push_back(std::move(assistant_msg));
+                finished = true;
+                break;
+            }
+
+            bool valid_calls = true;
+            for (const auto & call : content.tool_calls) {
+                if (call.id.empty() || call.name.empty() || call.arguments.empty()) {
+                    valid_calls = false;
+                    break;
+                }
+            }
+
+            if (!valid_calls) {
+                ui::show_error("Received an incomplete tool call. It was not executed.");
+                finished = true;
+                break;
+            }
+
+            json tool_calls = json::array();
+
+            for (const auto & call : content.tool_calls) {
+                json tool_call = {
+                    {"id", call.id},
+                    {"type", "function"},
+                    {"function", {
+                        {"name", call.name},
+                        {"arguments", call.arguments}
+                    }}
+                };
+
+                tool_calls.push_back(std::move(tool_call));
+            }
+
+            assistant_msg["tool_calls"] = std::move(tool_calls);
+            impl->messages.push_back(std::move(assistant_msg));
+
+            for (const auto & call : content.tool_calls) {
+                const std::string result =
+                    execute_approved_tool(call.name, call.arguments);
+
+                json tool_msg = {
+                    {"role", "tool"},
+                    {"tool_call_id", call.id},
+                    {"content", result}
+                };
+
+                impl->messages.push_back(std::move(tool_msg));
+
+                ui::show_message(string_format(
+                    "\n[Tool: %s]\n%s",
+                    call.name.c_str(),
+                    result.c_str()
+                ));
+            }
+
+            if (round == 3) {
+                ui::show_info("\n[Tool round limit reached. Generating final response.]");
+
+                content = generated_content{};
+
+                if (generate_completion(content, timings, false)) {
+                    json final_msg = {
+                        {"role", "assistant"},
+                        {"content", content.content}
+                    };
+
+                    if (!content.reasoning.empty()) {
+                        final_msg["reasoning_content"] = content.reasoning;
+                    }
+
+                    impl->messages.push_back(std::move(final_msg));
+                }
+
+                finished = true;
+                break;
+            }
         }
-        impl->messages.push_back(std::move(assistant_msg));
+
+        (void) finished;
 
         if (output_file) {
             std::string out_content = "Assistant:\n";
